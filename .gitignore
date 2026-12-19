@@ -1,7 +1,9 @@
 venv/
 __pycache__/
-*.pyc
-input.csv
-serial_output/
-parallel_output/
-serial.prof
+*.csv
+*_output/
+*.prof
+*.png
+*.docx
+*.zip
+results.json

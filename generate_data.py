@@ -1,80 +1,33 @@
+"""Create input.csv. Usage: python3 generate_data.py --records N"""
+import argparse
+import numpy as np
+import pandas as pd
+from core import SEED, BLOCK
 
-import csv
-import random
-import time
+ap = argparse.ArgumentParser()
+ap.add_argument("--records", type=int, default=(SEED % 10 + 1) * 200_000)
+ap.add_argument("--out", default="input.csv")
+args = ap.parse_args()
+n, s = args.records, args.records // 5
+rng = np.random.default_rng(SEED)
 
-# Student's registration number
-SEED = 235168
+classes = rng.integers(1, 21, s, dtype=np.uint8)          # one class per student
+courses = np.empty((s, 5), dtype=np.uint8)                # 5 different courses per student
+for a in range(0, s, 200_000):
+    k = min(200_000, s - a)
+    courses[a:a + k] = rng.random((k, 40)).argsort(axis=1)[:, :5] + 1
+courses = courses.ravel()
+marks = rng.integers(0, 101, n, dtype=np.uint8)
+order = np.arange(n, dtype=np.uint32)
+rng.shuffle(order)                                        # random record order
 
-# Initial number of examination records
-N = 20800000
-
-# Each student has exactly 5 course records
-NUMBER_OF_COURSES = 5
-
-# Create random generator using registration number
-rng = random.Random(SEED)
-
-def generate_data():
-
-    start_time = time.perf_counter()
-
-    number_of_students = N // NUMBER_OF_COURSES
-
-    records = []
-
-    print("Generating examination records...")
-    print(f"Total records: {N:,}")
-    print(f"Total students: {number_of_students:,}")
-
-    for student_id in range(1, number_of_students + 1):
-
-        # Assign a random class to the student
-        class_id = rng.randint(1, 20)
-
-        # Select 5 different courses
-        courses = rng.sample(range(1, 41), NUMBER_OF_COURSES)
-
-        for course_number in courses:
-
-            course_code = f"C{course_number:02d}"
-
-            # Calculate fixed credit hours
-            credit_hours = (course_number % 4) + 1
-
-            # Generate random marks
-            marks = rng.randint(0, 100)
-
-            record = (
-                f"{student_id},{class_id},"
-                f"{course_code},{credit_hours},{marks}\n"
-            )
-
-            records.append(record)
-
-    print("Shuffling records...")
-    rng.shuffle(records)
-
-    print("Writing input.csv...")
-
-    with open("input.csv", "w", newline="") as file:
-
-        file.write(
-            "student_id,class_id,course_code,credit_hours,marks\n"
-        )
-
-        file.writelines(records)
-
-    end_time = time.perf_counter()
-
-    print("\n========== DATASET GENERATED ==========")
-    print(f"Registration Number: {SEED}")
-    print(f"Random Seed: {SEED}")
-    print(f"Total Students: {number_of_students:,}")
-    print(f"Total Records: {len(records):,}")
-    print(f"Output File: input.csv")
-    print(f"Generation Time: {end_time - start_time:.2f} seconds")
-
-
-if __name__ == "__main__":
-    generate_data()
+names = np.array([f"C{c:02d}" for c in range(41)], dtype=object)
+with open(args.out, "w", newline="") as f:
+    f.write("student_id,class_id,course_code,credit_hours,marks\n")
+    for a in range(0, n, BLOCK):
+        i = order[a:a + BLOCK]
+        student = i // 5
+        c = courses[i]
+        pd.DataFrame({0: student + 1, 1: classes[student], 2: names[c], 3: c % 4 + 1,
+                      4: marks[i]}).to_csv(f, header=False, index=False, lineterminator="\n")
+print(f"Seed {SEED}: {n:,} records, {s:,} students written to {args.out}")

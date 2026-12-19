@@ -1,389 +1,108 @@
-
+"""Parallel version: processes plus shared memory. Usage: python3 parallel.py --workers 4 [--lock]"""
 import argparse
-import csv
-import multiprocessing as mp
-import os
 import time
-from pathlib import Path
-
+from multiprocessing import Lock, Pool, shared_memory
 import numpy as np
+import core
+
+A = {}            # name -> NumPy view of a shared block (filled in every process)
+BLOCKS = {}       # name -> (SharedMemory object, shape, dtype)
+LOCK = None
 
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-N = 20_800_000
-NUMBER_OF_STUDENTS = N // 5
-NUMBER_OF_COURSES = 40
-NUMBER_OF_CLASSES = 20
-
-INPUT_FILE = "input.csv"
-OUTPUT_DIR = "parallel_output"
-
-# Grade points are stored as integer hundredths.
-GRADE_POINTS = np.array(
-    [400, 367, 333, 300, 267, 233, 200, 167, 0],
-    dtype=np.int32
-)
-
-GRADE_NAMES = ["A", "A-", "B+", "B", "B-", "C+", "C", "C-", "F"]
-
-# Shared read-only dataset inherited by workers using fork.
-RECORDS = None
+def share(name, shape, dtype):
+    """Create a zero-filled array in shared memory."""
+    size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+    shm = shared_memory.SharedMemory(create=True, size=size)
+    BLOCKS[name] = (shm, shape, dtype)
+    A[name] = np.ndarray(shape, dtype, buffer=shm.buf)
+    return A[name]
 
 
-# ============================================================
-# READ INPUT
-# ============================================================
-
-def read_input():
-    global RECORDS
-
-    print("Reading input.csv...")
-
-    records = np.empty((N, 5), dtype=np.int32)
-
-    with open(INPUT_FILE, "r", newline="") as file:
-        reader = csv.reader(file)
-        next(reader)
-
-        for index, row in enumerate(reader):
-            records[index] = [
-                int(row[0]),
-                int(row[1]),
-                int(row[2][1:]),
-                int(row[3]),
-                int(row[4])
-            ]
-
-    RECORDS = records
-
-    print(f"Successfully loaded {len(RECORDS):,} records.")
+def describe():
+    return {k: (shm.name, shape, dtype) for k, (shm, shape, dtype) in BLOCKS.items()}
 
 
-# ============================================================
-# WORKER FUNCTION
-# Each worker processes a separate row range.
-# ============================================================
-
-def process_chunk(task):
-    start, end = task
-
-    chunk = RECORDS[start:end]
-
-    student_ids = chunk[:, 0]
-    class_ids = chunk[:, 1]
-    course_codes = chunk[:, 2]
-    credits = chunk[:, 3]
-    marks = chunk[:, 4]
-
-    # Assign a grade index to every record.
-    grade_index = np.select(
-        [
-            marks >= 85,
-            marks >= 80,
-            marks >= 75,
-            marks >= 70,
-            marks >= 65,
-            marks >= 60,
-            marks >= 55,
-            marks >= 50
-        ],
-        [0, 1, 2, 3, 4, 5, 6, 7],
-        default=8
-    )
-
-    points = GRADE_POINTS[grade_index]
-
-    # Weighted grade points for each course record.
-    weighted_points = points * credits
-
-    # Aggregate weighted points for each student.
-    partial_weighted = np.bincount(
-        student_ids,
-        weights=weighted_points,
-        minlength=NUMBER_OF_STUDENTS + 1
-    ).astype(np.uint16)
-
-    # Aggregate credit hours for each student.
-    partial_credits = np.bincount(
-        student_ids,
-        weights=credits,
-        minlength=NUMBER_OF_STUDENTS + 1
-    ).astype(np.uint8)
-
-    # Store each student's class ID.
-    partial_classes = np.zeros(
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.uint8
-    )
-
-    partial_classes[student_ids] = class_ids
-
-    # Course-grade distribution.
-    distribution_index = (
-        (course_codes - 1) * 9 + grade_index
-    )
-
-    partial_distribution = np.bincount(
-        distribution_index,
-        minlength=NUMBER_OF_COURSES * 9
-    )
-
-    return (
-        partial_weighted,
-        partial_credits,
-        partial_classes,
-        partial_distribution
-    )
+def init(lock):
+    global LOCK
+    LOCK = lock
 
 
-# ============================================================
-# CALCULATE FINAL GPA AND RANKS
-# ============================================================
-
-def calculate_gpa_and_ranks(weighted_sum, total_credits, student_class):
-
-    # Round GPA to two decimal places using half-up rounding.
-    gpa_hundredths = np.zeros(
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.int32
-    )
-
-    gpa_hundredths[1:] = (
-        2 * weighted_sum[1:] + total_credits[1:]
-    ) // (2 * total_credits[1:])
-
-    student_ids = np.arange(
-        1,
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.int32
-    )
-
-    student_gpas = gpa_hundredths[1:]
-    student_classes = student_class[1:]
-
-    # Sort by class ascending, GPA descending, student ID ascending.
-    order = np.lexsort((
-        student_ids,
-        -student_gpas,
-        student_classes
-    ))
-
-    sorted_ids = student_ids[order]
-    sorted_gpas = student_gpas[order]
-    sorted_classes = student_classes[order]
-
-    # Competition ranking: 1, 2, 2, 4.
-    new_group = np.empty(NUMBER_OF_STUDENTS, dtype=bool)
-    new_group[0] = True
-
-    new_group[1:] = (
-        (sorted_classes[1:] != sorted_classes[:-1]) |
-        (sorted_gpas[1:] != sorted_gpas[:-1])
-    )
-
-    positions = np.arange(
-        1,
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.int32
-    )
-
-    group_starts = np.maximum.accumulate(
-        np.where(new_group, positions, 0)
-    )
-
-    ranks = positions - group_starts + 1
-
-    return (
-        student_ids,
-        student_gpas,
-        sorted_ids,
-        sorted_gpas,
-        sorted_classes,
-        ranks
-    )
+def attach(info):
+    """In a worker: open the shared blocks by name (the data is not copied)."""
+    for k, (shm_name, shape, dtype) in info.items():
+        if k not in A:
+            shm = shared_memory.SharedMemory(name=shm_name)
+            BLOCKS[k] = (shm, shape, dtype)
+            A[k] = np.ndarray(shape, dtype, buffer=shm.buf)
 
 
-# ============================================================
-# WRITE OUTPUT FILES
-# ============================================================
-
-def write_outputs(results, distribution):
-
-    (
-        student_ids,
-        student_gpas,
-        sorted_ids,
-        sorted_gpas,
-        sorted_classes,
-        ranks
-    ) = results
-
-    output_path = Path(OUTPUT_DIR)
-    output_path.mkdir(exist_ok=True)
-
-    # GPA output.
-    with open(output_path / "gpa.csv", "w", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(["student_id", "gpa"])
-
-        for student_id, gpa in zip(student_ids, student_gpas):
-            writer.writerow([
-                int(student_id),
-                f"{gpa / 100:.2f}"
-            ])
-
-    # Class ranking output.
-    with open(output_path / "ranks.csv", "w", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(["class_id", "student_id", "gpa", "rank"])
-
-        for class_id, student_id, gpa, rank in zip(
-            sorted_classes,
-            sorted_ids,
-            sorted_gpas,
-            ranks
-        ):
-            writer.writerow([
-                int(class_id),
-                int(student_id),
-                f"{gpa / 100:.2f}",
-                int(rank)
-            ])
-
-    # Course-grade distribution output.
-    with open(
-        output_path / "distribution.csv",
-        "w",
-        newline=""
-    ) as file:
-
-        writer = csv.writer(file)
-        writer.writerow(["course_code", "grade", "count"])
-
-        distribution = distribution.reshape(
-            NUMBER_OF_COURSES, 9
-        )
-
-        for course_index in range(NUMBER_OF_COURSES):
-            for grade_index, grade_name in enumerate(GRADE_NAMES):
-
-                writer.writerow([
-                    f"C{course_index + 1:02d}",
-                    grade_name,
-                    int(distribution[course_index, grade_index])
-                ])
+def phase1(info, w, lo, hi):
+    """Grades and per-student totals for one slice of records."""
+    attach(info)
+    # A["partial"][w] is this worker's private row, so no lock is needed
+    dist = core.process_records(A, lo, hi, A["partial"][w], A["cls_of"])
+    if "shared_dist" in A:                        # lock experiment only
+        with LOCK:
+            A["shared_dist"][:] += dist
+        return None
+    return dist                                   # separate counters, combined later
 
 
-# ============================================================
-# MAIN PARALLEL PROCESSING
-# ============================================================
+def phase2(info, lo, hi):
+    """Add the workers' rows, compute GPAs and the class histogram for students lo..hi."""
+    attach(info)
+    totals = A["partial"][:, lo:hi].sum(axis=0, dtype=np.uint32)
+    A["gpa"][lo:hi] = core.gpa_from_totals(totals)
+    start = max(lo, 1)                            # index 0 is not a student
+    return core.class_histogram(A["cls_of"][start:hi], A["gpa"][start:hi])
+
+
+def phase3(info, lo, hi, table):
+    """Look up each student's rank."""
+    attach(info)
+    A["rank"][lo:hi] = table[A["cls_of"][lo:hi], A["gpa"][lo:hi]]
+
+
+def split(n, parts):
+    edges = [n * i // parts for i in range(parts + 1)]
+    return list(zip(edges[:-1], edges[1:]))
+
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--lock", action="store_true", help="use one locked grade counter")
+    args = ap.parse_args()
+    p = args.workers
+    try:
+        data = core.load("input.csv", share)      # read straight into shared memory
+        n = len(data["sid"])
+        students = n // 5
 
-    parser = argparse.ArgumentParser(
-        description="Parallel student result processing"
-    )
-
-    parser.add_argument(
-        "--workers",
-        type=int,
-        choices=[1, 2, 4, 8],
-        required=True
-    )
-
-    args = parser.parse_args()
-    workers = args.workers
-
-    read_input()
-
-    print()
-    print("=" * 45)
-    print(f"PARALLEL RESULT PROCESSING ({workers} WORKERS)")
-    print("=" * 45)
-
-    # Divide the input rows into approximately equal chunks.
-    chunk_size = N // workers
-
-    tasks = []
-
-    for worker_index in range(workers):
-        start = worker_index * chunk_size
-
-        if worker_index == workers - 1:
-            end = N
-        else:
-            end = start + chunk_size
-
-        tasks.append((start, end))
-
-    # Arrays used to combine worker results.
-    weighted_sum = np.zeros(
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.uint32
-    )
-
-    total_credits = np.zeros(
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.uint8
-    )
-
-    student_class = np.zeros(
-        NUMBER_OF_STUDENTS + 1,
-        dtype=np.uint8
-    )
-
-    distribution = np.zeros(
-        NUMBER_OF_COURSES * 9,
-        dtype=np.int64
-    )
-
-    # Use fork so workers share the already-loaded input array.
-    context = mp.get_context("fork")
-
-    start_time = time.perf_counter()
-
-    with context.Pool(processes=workers) as pool:
-
-        for result in pool.imap_unordered(process_chunk, tasks):
-
-            partial_weighted, partial_credits, partial_classes, partial_distribution = result
-
-            weighted_sum += partial_weighted
-            total_credits += partial_credits
-
-            np.maximum(
-                student_class,
-                partial_classes,
-                out=student_class
-            )
-
-            distribution += partial_distribution
-
-    # Calculate GPA and ranks after combining worker results.
-    results = calculate_gpa_and_ranks(
-        weighted_sum,
-        total_credits,
-        student_class
-    )
-
-    end_time = time.perf_counter()
-
-    processing_time = end_time - start_time
-
-    print()
-    print("========== PARALLEL RESULTS ==========")
-    print(f"Students processed: {NUMBER_OF_STUDENTS:,}")
-    print(f"Records processed: {N:,}")
-    print(f"Number of workers: {workers}")
-    print(f"Parallel processing time: {processing_time:.4f} seconds")
-
-    write_outputs(results, distribution)
-
-    print()
-    print(f"Output files saved in '{OUTPUT_DIR}'.")
+        start = time.perf_counter()               # includes process start-up
+        share("cls_of", (students + 1,), np.uint8)
+        share("partial", (p, students + 1), np.uint32)
+        share("gpa", (students + 1,), np.uint16)
+        share("rank", (students + 1,), np.uint32)
+        if args.lock:
+            share("shared_dist", (core.COURSES * 9,), np.int64)
+        info = describe()
+        with Pool(p, initializer=init, initargs=(Lock(),)) as pool:
+            # starmap returns only when every worker has finished: it is the barrier
+            dists = pool.starmap(phase1, [(info, w, lo, hi) for w, (lo, hi) in enumerate(split(n, p))])
+            hists = pool.starmap(phase2, [(info, lo, hi) for lo, hi in split(students + 1, p)])
+            table = core.rank_table(sum(hists))   # serial step
+            pool.starmap(phase3, [(info, lo, hi, table) for lo, hi in split(students + 1, p)])
+            dist = A["shared_dist"].copy() if args.lock else sum(dists)
+            elapsed = time.perf_counter() - start
+        print(f"Processing time: {elapsed:.4f} s")
+        core.write_outputs("parallel_output", A["cls_of"][1:], A["gpa"][1:], A["rank"][1:], dist)
+    finally:
+        A.clear()
+        data = None
+        for shm, _, _ in BLOCKS.values():
+            shm.unlink()                          # free the shared memory
 
 
 if __name__ == "__main__":
