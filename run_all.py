@@ -1,4 +1,4 @@
-"""Runs every measurement the assignment asks for, then builds the Word report.
+"""Runs every measurement the assignment asks for, then draws the charts.
 Usage: python3 run_all.py            (--min-time and --start are only for testing)"""
 import argparse, cProfile, io, json, math, platform, pstats, statistics, subprocess, sys
 import memory
@@ -69,4 +69,4 @@ keys = ("Architecture", "Model name", "CPU(s):", "Thread(s)", "Core(s)", "Socket
 res["lscpu"] = "\n".join(l for l in lscpu.splitlines() if l.startswith(keys))
 res["system"] = f"{platform.platform()}, Python {platform.python_version()}"
 json.dump(res, open("results.json", "w"), indent=1)
-subprocess.run([PY, "make_report.py"], check=True)
+subprocess.run([PY, "make_charts.py"], check=True)

@@ -3,7 +3,7 @@ __pycache__/
 *.csv
 *_output/
 *.prof
-*.png
+results.json
+run_log.txt
 *.docx
 *.zip
-results.json
